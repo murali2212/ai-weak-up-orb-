@@ -1,0 +1,22 @@
+# Orb Popup settings
+# After changing these, right-click the orb icon near the clock, choose Exit, then start OrbPopup.exe again.
+
+# Orb width, and the space between the orb and the taskbar, in pixels (at 100% display scaling)
+size = 120
+gap = 10
+
+# Seconds of quiet before the orb hides
+hide_after = 8
+
+# Wake phrases, separated by commas. Use the name of your assistant, for example: hey nova, hello nova
+# Longer phrases work better than short ones. Set voice_wakeup to off to use only the shortcut.
+voice_wakeup = on
+wake_phrases = hey assistant, hello assistant
+
+# How sure Windows must be that it heard a wake phrase (0.1 to 0.99).
+# Lower it if your phrase is missed. Raise it if the orb appears by mistake.
+wake_confidence = 0.3
+
+# How easily your voice moves the orb (0.2 to 5), and how strongly it shakes (0 to 1.2)
+sensitivity = 1
+motion = 1

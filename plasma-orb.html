@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plasma Orb</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; }
+  #error { position: fixed; inset: 0; display: grid; place-items: center; color: #d9c8dc; font: 16px system-ui, sans-serif; }
+  #error[hidden] { display: none; }
+
+  #controls {
+    --level: 0;
+    position: fixed; right: 20px; bottom: 20px; max-width: min(300px, calc(100vw - 40px));
+    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+    color: #eadfee; font: 500 15px/1.35 system-ui, sans-serif;
+  }
+  #state { display: flex; align-items: center; gap: 10px; text-align: right; text-shadow: 0 1px 4px #000; }
+  #dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: #75677a; transform: scale(calc(1 + var(--level))); }
+  #controls[data-state="listening"] #dot { background: #c99bd0; }
+  #controls[data-state="hearing"] #dot { background: #c6ecff; box-shadow: 0 0 12px #c6ecff; }
+  #mic {
+    min-height: 44px; padding: 0 20px; border: 1px solid #8a6a8a; border-radius: 22px;
+    background: rgba(24, 14, 27, 0.88); color: inherit; font: inherit; cursor: pointer;
+  }
+  #mic:hover { background: #3a273d; }
+  #mic:focus-visible { outline: 2px solid #c6ecff; outline-offset: 3px; }
+  #mic[aria-busy="true"] { opacity: 0.6; cursor: wait; }
+  #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @media (orientation: portrait) {
+    #controls { right: 50%; transform: translateX(50%); width: max-content; align-items: center; }
+    #state { text-align: center; }
+  }
+</style>
+</head>
+<body>
+<canvas id="orb" role="img" aria-label="Glass orb with glowing points joined by electric arcs that react to your voice"></canvas>
+<div id="error" hidden>This animation needs WebGL 2.</div>
+<div id="controls" data-state="off">
+  <div id="state" aria-hidden="true"><span id="dot"></span><span id="label">Microphone off</span></div>
+  <button id="mic" type="button">Start listening</button>
+  <div id="announce" role="status"></div>
+</div>
+
+<script>
+// ---------- Settings ----------
+const CONFIG = {
+  nodes: 21,          // number of glowing points
+  speed: 1,           // animation speed
+  orbSize: 0.88,      // orb diameter as a share of the screen's shorter side
+  linkDistance: 0.40, // how far an arc can jump
+  maxLinks: 5,        // arcs each point can start
+  arcJitter: 0.13,    // how jagged the arcs are
+  glow: 0.25,         // glow strength of each point
+  glowSize: 0.16,     // glow radius of each point
+  micSensitivity: 1,  // raise this if quiet speech barely moves the orb
+  voiceMotion: 1      // how strongly your voice shakes the orb (0 to 1.2)
+};
+const N = CONFIG.nodes;
+const EXTENT = 0.72;  // area of the orb covered by the arc layer
+const LAYER = 1280;   // arc layer resolution in pixels
+
+// ---------- Helpers ----------
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const smooth = x => x * x * (3 - 2 * x);
+
+let randomState = 7;
+function random() { // repeatable, so the orb starts the same way every time
+  randomState = (randomState + 0x6D2B79F5) | 0;
+  let x = Math.imul(randomState ^ (randomState >>> 15), 1 | randomState);
+  x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+  return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+}
+
+function hash(a, b, c) { // -1 to 1
+  let h = Math.imul(a, 374761393) ^ Math.imul(b, 668265263) ^ Math.imul(c, 2147483647);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 2147483648 - 1;
+}
+
+function flicker(k, seed, time) { // moves smoothly between random kinks
+  const i = Math.floor(time);
+  return lerp(hash(k, i, seed), hash(k, i + 1, seed), smooth(time - i));
+}
+
+// ---------- Voice ----------
+// The sound is only measured on this device. It is never recorded, played back or sent.
+const BAND_EDGES = [90, 250, 500, 1000, 2000, 3500, 6000]; // Hz, deep to sharp voice sounds
+const BANDS = BAND_EDGES.length - 1;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const voice = {
+  level: 0,   // fast: drives the shaking
+  energy: 0,  // slow: drives the glow, so it does not flash with each syllable
+  shake: 0,   // level after the motion settings
+  clock: 0,   // real time, so the shaking keeps a steady pace
+  lastHeard: -Infinity,
+  bands: new Float32Array(BANDS),
+  ripples: new Float32Array(BANDS)
+};
+const bandTargets = new Float32Array(BANDS);
+const controls = document.getElementById('controls');
+const micButton = document.getElementById('mic');
+let mic = null, micPending = false;
+
+function setState(state, text, announce = true) {
+  controls.dataset.state = state;
+  document.getElementById('label').textContent = text;
+  if (announce) document.getElementById('announce').textContent = text;
+}
+
+function stopListening(message = 'Microphone off') {
+  if (!mic) return;
+  const { stream, audio } = mic;
+  mic = null;
+  stream.getTracks().forEach(track => track.stop());
+  audio.close();
+  micButton.textContent = 'Start listening';
+  setState('off', message);
+}
+
+async function startListening() {
+  if (micPending) return;
+  micPending = true;
+  micButton.setAttribute('aria-busy', 'true');
+  setState('off', 'Allow the microphone when asked');
+  let audio, stream;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new DOMException('', 'NotSupportedError');
+    audio = new AudioContext();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    audio.resume();
+
+    const filter = new BiquadFilterNode(audio, { type: 'highpass', frequency: 90 }); // cuts low rumble
+    const analyser = new AnalyserNode(audio, {
+      fftSize: 1024, minDecibels: -95, maxDecibels: -20, smoothingTimeConstant: 0.55
+    });
+    const source = audio.createMediaStreamSource(stream);
+    source.connect(filter).connect(analyser); // not connected to the speakers
+    mic = {
+      stream, audio, source, analyser, floor: -60,
+      samples: new Float32Array(analyser.fftSize),
+      spectrum: new Uint8Array(analyser.frequencyBinCount)
+    };
+    const active = mic;
+    stream.getAudioTracks()[0].addEventListener('ended', () => {
+      if (mic === active) stopListening('Microphone disconnected');
+    });
+    voice.lastHeard = -Infinity;
+    micButton.textContent = 'Stop listening';
+    setState('listening', 'Listening. Say something');
+  } catch (error) {
+    stream?.getTracks().forEach(track => track.stop());
+    audio?.close();
+    setState('off', {
+      NotAllowedError: 'Microphone blocked. Allow it in your browser settings, then try again',
+      NotFoundError: 'No microphone found',
+      NotReadableError: 'Can’t use the microphone. Another app may be using it',
+      NotSupportedError: 'The microphone isn’t available here. Open this page in Chrome or Edge'
+    }[error.name] || 'Couldn’t start the microphone. Try again');
+  } finally {
+    micPending = false;
+    micButton.removeAttribute('aria-busy');
+  }
+}
+
+micButton.addEventListener('click', () => mic ? stopListening() : startListening());
+addEventListener('pagehide', () => stopListening());
+
+// Moves towards a target at the same speed on any screen refresh rate.
+function follow(value, target, dt, rise, fall) {
+  const next = target + (value - target) * Math.exp(-dt / (target > value ? rise : fall));
+  return next < 0.0005 ? 0 : next;
+}
+
+function updateVoice(dt) {
+  voice.clock += dt;
+  let target = 0;
+  bandTargets.fill(0);
+
+  if (mic) {
+    const { analyser, samples, spectrum, audio } = mic;
+    analyser.getFloatTimeDomainData(samples);
+    let sum = 0;
+    for (const s of samples) sum += s * s;
+    const db = 20 * Math.log10(Math.max(Math.sqrt(sum / samples.length), 1e-5));
+
+    // Learn the room's background noise: drops quickly in pauses, rises slowly.
+    mic.floor += db < mic.floor
+      ? (db - mic.floor) * (1 - Math.exp(-dt / 0.25))
+      : Math.min(2 * dt, db - mic.floor);
+    mic.floor = Math.min(-35, Math.max(-62, mic.floor));
+    // Starts 8 dB above the room noise. The wide range keeps quiet and loud speech distinct.
+    target = clamp01((db - mic.floor - 8) / 38 * CONFIG.micSensitivity);
+
+    analyser.getByteFrequencyData(spectrum);
+    const hzPerBin = audio.sampleRate / analyser.fftSize;
+    let loudest = 1;
+    for (let i = 0; i < BANDS; i++) {
+      const from = Math.max(1, Math.round(BAND_EDGES[i] / hzPerBin));
+      const to = Math.min(spectrum.length, Math.max(from + 1, Math.round(BAND_EDGES[i + 1] / hzPerBin)));
+      let total = 0;
+      for (let bin = from; bin < to; bin++) total += spectrum[bin];
+      bandTargets[i] = total / Math.max(1, to - from);
+      loudest = Math.max(loudest, bandTargets[i]);
+    }
+    for (let i = 0; i < BANDS; i++) bandTargets[i] = target * (bandTargets[i] / loudest) ** 2;
+  }
+
+  const motion = CONFIG.voiceMotion * (calm.matches ? 0.25 : 1);
+  voice.level = follow(voice.level, target, dt, 0.04, 0.16);
+  voice.energy = follow(voice.energy, voice.level, dt, 0.3, 0.6);
+  voice.shake = voice.level * motion;
+  for (let i = 0; i < BANDS; i++) {
+    voice.bands[i] = follow(voice.bands[i], bandTargets[i], dt, 0.04, 0.16);
+    voice.ripples[i] = voice.bands[i] * motion;
+  }
+  controls.style.setProperty('--level', voice.level.toFixed(2));
+
+  if (mic) {
+    if (voice.level > 0.12) voice.lastHeard = voice.clock;
+    const hearing = voice.clock - voice.lastHeard < 0.5;
+    const muted = mic.stream.getAudioTracks()[0].muted;
+    const state = hearing ? 'hearing' : 'listening';
+    const text = muted ? 'Your microphone is muted' : hearing ? 'Hearing you'
+      : voice.lastHeard === -Infinity ? 'Listening. Say something' : 'Listening';
+    if (controls.dataset.state !== state || document.getElementById('label').textContent !== text)
+      setState(state, text, muted); // screen readers are not told about every pause
+  }
+}
+
+// ---------- Moving points ----------
+const nodes = Array.from({ length: N }, (_, i) => ({
+  group: i % 3 === 2 ? 1 : 0,          // one large cluster and one small one
+  reach: i % 7 === 3 ? 1.75 : 1,       // a few points stray towards the glass
+  waves: Array.from({ length: 3 }, () => ({
+    f1: 0.5 + random() * 0.8, p1: random() * 6.283,
+    f2: 1.2 + random() * 1.1, p2: random() * 6.283
+  })),
+  x: 0, y: 0, z: 0
+}));
+
+function updateNodes(t) {
+  const breathe = phase => smooth(0.5 + 0.5 * Math.sin(t * 1.85 + phase));
+  const groups = [
+    { x: 0.10 * Math.sin(t * 0.83), y: 0.10 * Math.cos(t * 0.67),
+      spread: lerp(0.19, 0.44, breathe(-0.6)) },
+    { x: 0.24 * Math.sin(t * 0.71 + 2), y: 0.24 * Math.cos(t * 0.93 + 1),
+      spread: lerp(0.13, 0.40, breathe(-1.5)) }
+  ];
+  const turn = t * 0.35, c = Math.cos(turn), s = Math.sin(turn);
+
+  const open = 1 + 0.3 * voice.energy;   // the cluster opens up as you talk
+  const buzz = 0.04 * voice.shake;       // and every point vibrates
+  for (const [i, n] of nodes.entries()) {
+    const g = groups[n.group];
+    const [a, b, d] = n.waves.map(w =>
+      0.68 * Math.sin(t * w.f1 + w.p1) + 0.32 * Math.sin(t * w.f2 + w.p2));
+    const size = g.spread * n.reach * open;
+    let x = g.x + (a * c + d * s) * size;
+    let y = g.y + b * size;
+    let z = (d * c - a * s) * size;
+    const length = Math.hypot(x, y, z);
+    if (length > 0.5) { // ease points to a stop inside the glass
+      const k = (0.5 + 0.18 * Math.tanh((length - 0.5) / 0.18)) / length;
+      x *= k; y *= k; z *= k;
+    }
+    n.x = x + buzz * flicker(i, 41, voice.clock * 20);
+    n.y = y + buzz * flicker(i, 43, voice.clock * 20);
+    n.z = z;
+  }
+}
+
+// ---------- Arc and point shapes, drawn flat before the glass bends them ----------
+const FLOATS = 10; // per vertex: x, y, u, v, half width, core width, r, g, b, alpha
+const EDGE = 2 * EXTENT / LAYER; // one layer pixel, used for soft edges
+let shapes = new Float32Array(FLOATS * 16384);
+let used = 0;
+
+function vertex(x, y, u, v, half, core, color, alpha) {
+  if (used + FLOATS > shapes.length) { // make room if the settings add more arcs
+    const bigger = new Float32Array(shapes.length * 2);
+    bigger.set(shapes);
+    shapes = bigger;
+  }
+  shapes[used++] = x; shapes[used++] = y; shapes[used++] = u; shapes[used++] = v;
+  shapes[used++] = half; shapes[used++] = core;
+  shapes[used++] = color[0]; shapes[used++] = color[1]; shapes[used++] = color[2];
+  shapes[used++] = alpha;
+}
+
+const nearness = z => clamp01(0.62 + z / 0.42); // 0 = back of the orb, 1 = front
+function depthColor(z) { // back: dusty pink, front: icy white
+  const k = nearness(z);
+  return [lerp(0.72, 0.925, k), lerp(0.59, 0.965, k), lerp(0.63, 1, k)];
+}
+
+function addArc(a, b, seed, strength, t) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const flat = Math.hypot(dx, dy) || 1e-4;
+  const nx = -dy / flat, ny = dx / flat;
+  const distance = Math.hypot(dx, dy, b.z - a.z);
+  const steps = Math.max(6, Math.round(distance * 48));
+  const time = t * 7 + (seed % 17) * 0.37;
+
+  const points = [];
+  for (let k = 0; k <= steps; k++) {
+    const u = k / steps, q = k / 4, i = Math.floor(q);
+    const broad = lerp(flicker(i, seed, time * 0.5), flicker(i + 1, seed, time * 0.5), q - i);
+    const fine = flicker(k, seed + 991, time);
+    const jitter = CONFIG.arcJitter * (1 + 1.1 * voice.shake);
+    const offset = distance * jitter * Math.sin(Math.PI * u) * (broad + fine * 0.45);
+    points.push([a.x + dx * u + nx * offset, a.y + dy * u + ny * offset]);
+  }
+
+  const z = (a.z + b.z) / 2, front = nearness(z);
+  const color = depthColor(z + 0.06);
+  const alpha = strength * lerp(0.4, 0.95, front);
+  const core = lerp(0.0022, 0.0042, front) * (1 + 0.5 * voice.shake);
+  const half = core + 0.009; // leaves room for the soft halo
+
+  // Neighbouring pieces share their corners, so there are no gaps or bright overlaps.
+  let previous = null;
+  for (let k = 0; k <= steps; k++) {
+    const p = points[Math.max(0, k - 1)], n = points[Math.min(steps, k + 1)];
+    const tx = n[0] - p[0], ty = n[1] - p[1], len = Math.hypot(tx, ty) || 1e-5;
+    const ox = -ty / len * half, oy = tx / len * half;
+    const [x, y] = points[k];
+    const current = [x + ox, y + oy, x - ox, y - oy];
+    if (previous) {
+      vertex(previous[0], previous[1], 0, 1, half, core, color, alpha);
+      vertex(previous[2], previous[3], 0, -1, half, core, color, alpha);
+      vertex(current[0], current[1], 0, 1, half, core, color, alpha);
+      vertex(current[0], current[1], 0, 1, half, core, color, alpha);
+      vertex(previous[2], previous[3], 0, -1, half, core, color, alpha);
+      vertex(current[2], current[3], 0, -1, half, core, color, alpha);
+    }
+    previous = current;
+  }
+}
+
+function addPoint(n) {
+  const front = nearness(n.z), color = depthColor(n.z);
+  const core = lerp(0.020, 0.030, front), half = core + 2 * EDGE;
+  for (const [u, v] of [[-1, -1], [1, -1], [-1, 1], [-1, 1], [1, -1], [1, 1]])
+    vertex(n.x + u * half, n.y + v * half, u, v, half, core, color, lerp(0.6, 1, front));
+}
+
+function buildShapes(t) {
+  used = 0;
+  const arcs = [];
+  const reach = CONFIG.linkDistance + 0.12 * voice.energy; // your voice makes arcs jump further
+  for (let i = 0; i < N; i++) {
+    const near = [];
+    for (let j = 0; j < N; j++) {
+      if (j === i) continue;
+      const a = nodes[i], b = nodes[j];
+      const d = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+      if (d < reach) near.push({ j, d });
+    }
+    near.sort((p, q) => p.d - q.d);
+    for (const link of near.slice(0, CONFIG.maxLinks)) {
+      // A pair that picks each other gets two strands, as in the recording.
+      arcs.push({ a: nodes[i], b: nodes[link.j], seed: i * 97 + link.j * 13 + 1,
+                  strength: smooth(clamp01((reach - link.d) / 0.09)) });
+    }
+  }
+  arcs.sort((p, q) => (p.a.z + p.b.z) - (q.a.z + q.b.z)); // back to front
+  for (const arc of arcs) addArc(arc.a, arc.b, arc.seed, arc.strength, t);
+  for (const n of [...nodes].sort((p, q) => p.z - q.z)) addPoint(n);
+}
+
+// ---------- Shaders: arcs and points ----------
+const SHAPE_VERTEX = `#version 300 es
+layout(location = 0) in vec4 aPosition; // x, y, u, v
+layout(location = 1) in vec2 aSize;     // half width, core width
+layout(location = 2) in vec4 aColor;
+out vec2 vUv;
+out vec2 vSize;
+out vec4 vColor;
+void main() {
+  vUv = aPosition.zw;
+  vSize = aSize;
+  vColor = aColor;
+  gl_Position = vec4(aPosition.xy / ${EXTENT.toFixed(4)}, 0.0, 1.0);
+}`;
+
+const SHAPE_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+in vec2 vSize;
+in vec4 vColor;
+out vec4 outColor;
+void main() {
+  float edge = ${EDGE.toFixed(7)};
+  float d = length(vUv);
+  float core = 1.0 - smoothstep(vSize.y - edge, vSize.y + edge, d * vSize.x);
+  float isArc = step(0.004, vSize.x - vSize.y); // only arcs have a halo
+  float halo = isArc * 0.16 * pow(max(0.0, 1.0 - d), 2.0);
+  float alpha = vColor.a * max(core, halo);
+  outColor = vec4(vColor.rgb * alpha, alpha);
+}`;
+
+// ---------- Shaders: glow, colours and glass ----------
+const ORB_VERTEX = `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const ORB_FRAGMENT = `#version 300 es
+precision highp float;
+uniform vec2 uResolution;
+uniform float uRadius;
+uniform float uPulse;
+uniform vec2 uNodes[${N}];
+uniform sampler2D uLayer;
+uniform float uShake;
+uniform float uEnergy;
+uniform float uClock;
+uniform float uRipples[${BANDS}];
+out vec4 outColor;
+
+const float FOLD = 0.67;
+const float PEAK = FOLD * 0.9;
+
+// Each part of your voice makes its own ripple around the glass:
+// deep sounds make a few wide waves, sharp sounds make many small ones.
+float ripple(float angle) {
+  return uRipples[0] * 0.018 * sin( 2.0 * angle + uClock *  7.0)
+       + uRipples[1] * 0.016 * sin( 3.0 * angle - uClock *  9.0)
+       + uRipples[2] * 0.013 * sin( 5.0 * angle + uClock * 12.0)
+       + uRipples[3] * 0.010 * sin( 8.0 * angle - uClock * 15.0)
+       + uRipples[4] * 0.008 * sin(13.0 * angle + uClock * 19.0)
+       + uRipples[5] * 0.006 * sin(21.0 * angle - uClock * 24.0);
+}
+
+// Maps a distance on the glass to a distance inside the orb.
+// Past FOLD, the image mirrors and runs back through the centre.
+float bend(float r) {
+  if (r < FOLD) return r - FOLD * 0.1 * pow(r / FOLD, 10.0);
+  float v = (r - FOLD) / (1.0 - FOLD);
+  return PEAK - 0.6 * v * v - 0.2 * pow(v, 12.0);
+}
+
+float density(vec2 p) {
+  float sum = 0.0;
+  for (int i = 0; i < ${N}; i++) {
+    vec2 d = p - uNodes[i];
+    sum += exp(-dot(d, d) / ${(2 * CONFIG.glowSize ** 2).toFixed(5)});
+  }
+  return sum * ${CONFIG.glow.toFixed(4)} * uPulse;
+}
+
+// Black > plum > mauve > cream > icy blue, sampled from the recording.
+vec3 palette(float d) {
+  vec3 c = vec3(0.006, 0.0, 0.006);
+  c = mix(c, vec3(0.105, 0.060, 0.112), smoothstep(0.02, 0.28, d));
+  c = mix(c, vec3(0.290, 0.208, 0.298), smoothstep(0.20, 0.65, d));
+  c = mix(c, vec3(0.455, 0.345, 0.465), smoothstep(0.55, 1.10, d));
+  c = mix(c, vec3(0.590, 0.470, 0.585), smoothstep(1.00, 1.60, d));
+  c = mix(c, vec3(0.760, 0.685, 0.700), smoothstep(1.45, 2.15, d));
+  c = mix(c, vec3(0.825, 0.795, 0.655), smoothstep(1.95, 2.75, d));
+  c = mix(c, vec3(0.780, 0.905, 0.955), smoothstep(2.80, 4.20, d));
+  return c;
+}
+
+void main() {
+  vec2 p = (gl_FragCoord.xy - 0.5 * uResolution) / uRadius;
+  float flat_r = length(p);
+  vec2 dir = flat_r > 1e-5 ? p / flat_r : vec2(1.0, 0.0);
+  float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+
+  // Your voice swells the orb and ripples its edge. The centre stays steady.
+  float edge = min(flat_r * flat_r, 1.0);
+  float r = flat_r / (1.0 + 0.03 * uShake + ripple(atan(dir.y, dir.x)) * edge);
+  float px = 1.0 / uRadius;
+  float mask = 1.0 - smoothstep(1.0 - px, 1.0 + px, r);
+
+  // A soft halo around the glass while you talk.
+  vec3 halo = vec3(0.46, 0.33, 0.50) * 0.75 * uEnergy * exp(-max(r - 1.0, 0.0) * 13.0);
+  if (mask <= 0.0) {
+    outColor = vec4(halo + (grain - 0.5) / 255.0 * step(0.001, uEnergy), 1.0);
+    return;
+  }
+
+  // Rings travel outwards through the inside of the orb.
+  float wave = 0.011 * uShake * sin(flat_r * 34.0 - uClock * 22.0)
+             * smoothstep(0.05, 0.30, flat_r) * (1.0 - smoothstep(0.60, 0.85, flat_r));
+  float glow = density(dir * (bend(min(r, 1.0)) + wave));
+  vec3 color = palette(glow);
+
+  // The edge squeezes a lot of detail into each pixel, so average 6 samples.
+  vec4 arcs = vec4(0.0);
+  for (int i = 0; i < 6; i++) {
+    float rr = clamp(r + ((float(i) + 0.5) / 6.0 - 0.5) * px, 0.0, 1.0);
+    arcs += texture(uLayer, dir * (bend(rr) + wave) / ${(2 * EXTENT).toFixed(4)} + 0.5);
+  }
+  arcs /= 6.0;
+  // Points and arcs turn icy blue where the glow is strongest.
+  arcs.rgb = mix(arcs.rgb, arcs.a * vec3(0.80, 0.945, 1.0), 0.65 * smoothstep(0.9, 2.4, glow));
+  color = color * (1.0 - arcs.a) + arcs.rgb; // the layer uses premultiplied alpha
+
+  color *= 1.0 - 0.10 * smoothstep(0.975, 1.0, r);
+  color += (grain - 0.5) / 255.0; // hides colour banding
+  outColor = vec4(mix(halo, color, mask), 1.0);
+}`;
+
+// ---------- WebGL ----------
+const canvas = document.getElementById('orb');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
+
+function createProgram(vertexSource, fragmentSource) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost())
+      throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost())
+    throw new Error(gl.getProgramInfoLog(program));
+  return program;
+}
+
+let shapeProgram, orbProgram, shapeArray, emptyArray, shapeBuffer, layerTarget, uniforms;
+function setup() {
+  shapeProgram = createProgram(SHAPE_VERTEX, SHAPE_FRAGMENT);
+  orbProgram = createProgram(ORB_VERTEX, ORB_FRAGMENT);
+  uniforms = {};
+  for (const name of ['uResolution', 'uRadius', 'uPulse', 'uNodes', 'uLayer',
+                      'uShake', 'uEnergy', 'uClock', 'uRipples'])
+    uniforms[name] = gl.getUniformLocation(orbProgram, name);
+
+  emptyArray = gl.createVertexArray();
+  shapeArray = gl.createVertexArray();
+  shapeBuffer = gl.createBuffer();
+  gl.bindVertexArray(shapeArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, shapeBuffer);
+  let offset = 0;
+  [4, 2, 4].forEach((size, location) => {
+    gl.enableVertexAttribArray(location);
+    gl.vertexAttribPointer(location, size, gl.FLOAT, false, FLOATS * 4, offset * 4);
+    offset += size;
+  });
+
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, LAYER, LAYER);
+  const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  layerTarget = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0, 0, 0, 0);
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+const nodeData = new Float32Array(N * 2);
+function render(t) {
+  if (gl.isContextLost()) return;
+  resize();
+  updateNodes(t);
+  buildShapes(t);
+  nodes.forEach((n, i) => { nodeData[i * 2] = n.x; nodeData[i * 2 + 1] = n.y; });
+
+  // 1. Draw the arcs and points into the layer.
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget);
+  gl.viewport(0, 0, LAYER, LAYER);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.useProgram(shapeProgram);
+  gl.bindVertexArray(shapeArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, shapeBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, shapes.subarray(0, used), gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.TRIANGLES, 0, used / FLOATS);
+
+  // 2. Draw the glow, then bend everything through the glass.
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.BLEND);
+  gl.useProgram(orbProgram);
+  gl.bindVertexArray(emptyArray);
+  gl.uniform1i(uniforms.uLayer, 0);
+  gl.uniform2f(uniforms.uResolution, canvas.width, canvas.height);
+  gl.uniform1f(uniforms.uRadius, Math.min(canvas.width, canvas.height) * CONFIG.orbSize / 2);
+  gl.uniform1f(uniforms.uPulse, (1 + 0.04 * flicker(0, 5, t * 6)) * (1 + 0.8 * voice.energy));
+  gl.uniform1f(uniforms.uShake, voice.shake);
+  gl.uniform1f(uniforms.uEnergy, voice.energy);
+  gl.uniform1f(uniforms.uClock, voice.clock % (Math.PI * 2)); // every ripple repeats on this cycle
+  gl.uniform1fv(uniforms.uRipples, voice.ripples);
+  gl.uniform2fv(uniforms.uNodes, nodeData);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+if (!gl) {
+  document.getElementById('error').hidden = false;
+  controls.hidden = true;
+  controls.style.display = 'none';
+} else {
+  setup();
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', setup);
+
+  let time = 0, last = performance.now();
+  requestAnimationFrame(function frame(now) {
+    const dt = Math.min(Math.max(now - last, 0), 50) / 1000; // no jump after switching tabs
+    last = now;
+    updateVoice(dt);
+    time += dt * CONFIG.speed * (calm.matches ? 0.25 : 1 + 0.8 * voice.energy);
+    render(time);
+    requestAnimationFrame(frame);
+  });
+}
+</script>
+</body>
+</html>
